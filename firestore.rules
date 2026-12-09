@@ -1,0 +1,337 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Global Hardened Primitives ─────────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'rajuputratzy@gmail.com'
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 2 && slug.size() <= 80 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isTenantMember(tenantId) {
+      return isVerified() && exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid));
+    }
+
+    function getTenantRole(tenantId) {
+      return get(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function isTenantAdmin(tenantId) {
+      return isTenantMember(tenantId) && (getTenantRole(tenantId) in ['owner', 'admin']);
+    }
+
+    // ── Validation Blueprints ──────────────────────────────────────────────
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'activeTenantId', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('activeTenantId' in data) || isValidId(data.activeTenantId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenant(data, tenantId) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'plan', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'slug', 'plan', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.id == tenantId
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && isValidSlug(data.slug)
+        && data.plan in ['starter', 'team', 'enterprise']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantMember(data, tenantId, memberUid) {
+      return data.keys().hasAll(['uid', 'tenantId', 'displayName', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'tenantId', 'displayName', 'role', 'joinedAt'])
+        && data.uid == memberUid
+        && isValidId(data.uid)
+        && data.tenantId == tenantId
+        && isValidId(data.tenantId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['owner', 'admin', 'member']
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidUserWorkspaceLink(data, userId, tenantId) {
+      return data.keys().hasAll(['tenantId', 'userId', 'tenantName', 'tenantSlug', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['tenantId', 'userId', 'tenantName', 'tenantSlug', 'role', 'joinedAt'])
+        && data.tenantId == tenantId
+        && isValidId(data.tenantId)
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.tenantName is string && data.tenantName.size() >= 2 && data.tenantName.size() <= 80
+        && isValidSlug(data.tenantSlug)
+        && data.role in ['owner', 'admin', 'member']
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidMeetingSummary(summary) {
+      return summary is map
+        && summary.keys().hasAll(['executiveSummary', 'keyPoints', 'decisions', 'actionItems', 'topics', 'meetingType'])
+        && summary.keys().hasOnly(['executiveSummary', 'keyPoints', 'decisions', 'actionItems', 'topics', 'meetingType'])
+        && summary.executiveSummary is string && summary.executiveSummary.size() <= 4000
+        && summary.meetingType is string && summary.meetingType.size() <= 80
+        && summary.keyPoints is list && summary.keyPoints.size() <= 20
+        && (summary.keyPoints.size() == 0 || (summary.keyPoints[0] is string && summary.keyPoints[0].size() <= 400))
+        && summary.decisions is list && summary.decisions.size() <= 20
+        && (summary.decisions.size() == 0 || (summary.decisions[0] is string && summary.decisions[0].size() <= 400))
+        && summary.actionItems is list && summary.actionItems.size() <= 30
+        && (summary.actionItems.size() == 0 || summary.actionItems[0] is map)
+        && summary.topics is list && summary.topics.size() <= 12
+        && (summary.topics.size() == 0 || (summary.topics[0] is string && summary.topics[0].size() <= 60));
+    }
+
+    function isValidMeeting(data, tenantId, meetingId) {
+      return data.keys().hasAll([
+          'id', 'tenantId', 'authorId', 'authorName', 'title', 'source',
+          'language', 'status', 'durationSec', 'wordCount', 'transcriptText',
+          'segments', 'tags', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'tenantId', 'authorId', 'authorName', 'title', 'source',
+          'language', 'status', 'durationSec', 'wordCount', 'transcriptText',
+          'segments', 'summary', 'tags', 'createdAt', 'updatedAt'
+        ])
+        && data.id == meetingId
+        && isValidId(data.id)
+        && data.tenantId == tenantId
+        && isValidId(data.tenantId)
+        && isValidId(data.authorId)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 100
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.source in ['microphone', 'meeting_audio', 'upload', 'demo']
+        && data.language is string && data.language.size() >= 2 && data.language.size() <= 20
+        && data.status in ['draft', 'completed', 'archived']
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 86400
+        && data.wordCount is number && data.wordCount >= 0 && data.wordCount <= 200000
+        && data.transcriptText is string && data.transcriptText.size() <= 80000
+        && data.segments is list && data.segments.size() <= 200
+        && (data.segments.size() == 0 || data.segments[0] is map)
+        && data.tags is list && data.tags.size() <= 10
+        && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 40))
+        && (!('summary' in data) || isValidMeetingSummary(data.summary))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ── /users/{userId} (PII Isolated to Owner / Admin) ────────────────────
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (request.auth.uid == userId
+            && incoming().email == request.auth.token.email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'activeTenantId', 'email', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // ── /userTenants/{userId}/workspaces/{tenantId} ────────────────────────
+    match /userTenants/{userId}/workspaces/{tenantId} {
+      allow get: if isVerified() && isValidId(userId) && isValidId(tenantId) && request.auth.uid == userId;
+      allow list: if isVerified() && isValidId(userId) && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidId(tenantId)
+        && isValidUserWorkspaceLink(incoming(), userId, tenantId)
+        && incoming().joinedAt == request.time
+        && (
+          (request.auth.uid == userId
+            && incoming().role == 'owner'
+            && !exists(/databases/$(database)/documents/tenants/$(tenantId))
+            && getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid) ||
+          isTenantAdmin(tenantId) ||
+          isAdmin()
+        );
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidId(tenantId)
+        && isValidUserWorkspaceLink(incoming(), userId, tenantId)
+        && incoming().tenantId == existing().tenantId
+        && incoming().userId == existing().userId
+        && incoming().joinedAt == existing().joinedAt
+        && (
+          isAdmin() ||
+          (isTenantAdmin(tenantId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['tenantName', 'tenantSlug', 'role']))
+        );
+
+      allow delete: if isVerified()
+        && isValidId(userId)
+        && isValidId(tenantId)
+        && (request.auth.uid == userId || isTenantAdmin(tenantId) || isAdmin());
+    }
+
+    // ── /tenants/{tenantId} ────────────────────────────────────────────────
+    match /tenants/{tenantId} {
+      allow get: if isVerified() && isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(tenantId)
+        && isValidTenant(incoming(), tenantId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/userTenants/$(request.auth.uid)/workspaces/$(tenantId));
+
+      allow update: if isVerified()
+        && isValidId(tenantId)
+        && isValidTenant(incoming(), tenantId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isTenantAdmin(tenantId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'slug', 'plan', 'updatedAt']))
+        );
+
+      allow delete: if isVerified()
+        && isValidId(tenantId)
+        && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // ── /tenants/{tenantId}/members/{memberUid} (Master Gate) ────────────
+      match /members/{memberUid} {
+        allow get: if isVerified() && isValidId(tenantId) && isValidId(memberUid) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isVerified() && isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin()) && resource.data.tenantId == tenantId;
+
+        allow create: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(memberUid)
+          && isValidTenantMember(incoming(), tenantId, memberUid)
+          && incoming().joinedAt == request.time
+          && (
+            (memberUid == request.auth.uid
+              && incoming().role == 'owner'
+              && !exists(/databases/$(database)/documents/tenants/$(tenantId))
+              && getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid) ||
+            (isTenantAdmin(tenantId) && incoming().role in ['admin', 'member']) ||
+            isAdmin()
+          );
+
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(memberUid)
+          && isValidTenantMember(incoming(), tenantId, memberUid)
+          && incoming().uid == existing().uid
+          && incoming().tenantId == existing().tenantId
+          && incoming().joinedAt == existing().joinedAt
+          && (
+            isAdmin() ||
+            (isTenantAdmin(tenantId) && existing().role != 'owner' && incoming().role in ['admin', 'member'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName']))
+          );
+
+        allow delete: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(memberUid)
+          && (
+            isAdmin() ||
+            (isTenantAdmin(tenantId) && existing().role != 'owner')
+          );
+      }
+
+      // ── /tenants/{tenantId}/meetings/{meetingId} ─────────────────────────
+      match /meetings/{meetingId} {
+        allow get: if isVerified() && isValidId(tenantId) && isValidId(meetingId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isVerified() && isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin()) && resource.data.tenantId == tenantId;
+
+        allow create: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(meetingId)
+          && isValidMeeting(incoming(), tenantId, meetingId)
+          && incoming().authorId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isTenantMember(tenantId);
+
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(meetingId)
+          && isValidMeeting(incoming(), tenantId, meetingId)
+          && incoming().id == existing().id
+          && incoming().tenantId == existing().tenantId
+          && incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isTenantMember(tenantId) && existing().status != 'archived' && (
+              // Action 1: Author or Tenant Admin edits meeting metadata/transcript/status
+              ((existing().authorId == request.auth.uid || isTenantAdmin(tenantId)) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'title', 'transcriptText', 'segments', 'wordCount', 'durationSec', 'summary', 'tags', 'status', 'updatedAt'
+                ])) ||
+              // Action 2: Any tenant member checks off action items in summary
+              (incoming().diff(existing()).affectedKeys().hasOnly(['summary', 'updatedAt']))
+            ))
+          );
+
+        allow delete: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(meetingId)
+          && (isAdmin() || (isTenantMember(tenantId) && (existing().authorId == request.auth.uid || isTenantAdmin(tenantId))));
+      }
+    }
+  }
+}

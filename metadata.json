@@ -1,0 +1,6 @@
+{
+  "name": "SuaraNote — Live Transcribe & AI Meeting Summary",
+  "description": "Platform transkripsi percakapan dan rapat Zoom secara langsung multi-tenant dengan rangkuman AI otomatis, penyimpanan riwayat cloud, dan pendamping React Native.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
